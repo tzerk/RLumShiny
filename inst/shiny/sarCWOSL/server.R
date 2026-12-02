@@ -718,7 +718,7 @@ function(input, output, session) {
     log_axis <- paste0(ifelse(input$curve_logx, "x", ""),
                        ifelse(input$curve_logy, "y", ""))
 
-    p <- Luminescence::plot_RLum.Data.Curve(
+    p <- Luminescence::plot_RLum(
       object = curve,
       log = log_axis,
       norm = input$curve_norm,
