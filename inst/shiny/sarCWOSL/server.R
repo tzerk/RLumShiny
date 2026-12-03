@@ -6,10 +6,14 @@ function(input, output, session) {
   # Central store for all data and analysis state that is shared between
   # observers/renders and mutated by the user across the session.
   values <- reactiveValues(
+    ## the imported data as read, never modified after import
     data_primary = NULL,
+    ## shadow copy of data_primary reduced to the selected record types;
+    ## everything downstream (curve selection, curve plot, analysis) works
+    ## on this copy, so curves of an unselected type are temporarily gone
+    data_shadow = NULL,
     data_filtered = NULL,
     curve_table = NULL,
-    uids = NULL,
     file_extension = NULL,
     args = NULL,
     results = list(),
@@ -45,7 +49,11 @@ function(input, output, session) {
     selected_curve_row = 1,
     ## record types currently selected in the record-type table;
     ## NULL means "all record types selected"
-    selected_record_types = NULL)
+    selected_record_types = NULL,
+    ## uids of curves the user unticked in the curve table; kept separately so
+    ## that an individual deselection survives a record-type change (which
+    ## rebuilds the curve table from the shadow copy)
+    deselected_uids = character(0))
 
 # 3. Core helpers ---------------------------------------------------------
   # Small, self-contained functions used across several sections below.
@@ -55,56 +63,114 @@ function(input, output, session) {
     vapply(data@records, function(x) x@.uid, character(1))
   }
 
-  ## filter the currently selected position down to the given record types,
-  ## dropping internal XSYG curves (those whose record type starts with "_")
-  make_selection <- function(positions, recordTypes) {
-    ## NULL means "all record types selected"
-    if (is.null(recordTypes))
-      recordTypes <- sort(RLumShiny:::get_unique_types(values$data_primary))
-    ## remove internal XSYG curves
-    recordTypes <- grepv("^_", recordTypes, invert = TRUE)
-    if (length(positions) == 0 || length(recordTypes) == 0)
-      return(NULL)
+  ## record types that may actually be selected: all types present in the data,
+  ## minus the internal XSYG curves (those whose record type starts with "_")
+  available_types <- function() {
+    types <- sort(RLumShiny:::get_unique_types(values$data_primary))
+    grepv("^_", types, invert = TRUE)
+  }
 
-    data_filtered <- values$data_primary[as.numeric(input$positions)]
-    data_filtered <- lapply(data_filtered, function(x) {
-      subset(x, recordType %in% recordTypes)
+  ## record types to work with: those ticked in the record-type table, or all
+  ## available types when nothing has been deselected yet (NULL)
+  active_types <- function() {
+    types <- values$selected_record_types
+    if (is.null(types))
+      types <- available_types()
+    grepv("^_", types, invert = TRUE)
+  }
+
+  ## (Re)build the shadow copy: one RLum.Analysis per aliquot of data_primary,
+  ## reduced to the records of the active record types.  data_primary itself is
+  ## never touched, so re-ticking a record type restores its curves.
+  make_shadow <- function() {
+    types <- active_types()
+    lapply(values$data_primary, function(x) {
+      ## exact comparison on purpose: get_RLum(recordType =) matches globs, and
+      ## type names such as "IRSL (PMT)" would not survive that
+      keep <- vapply(x@records, function(r) r@recordType %in% types, logical(1))
+      if (!any(keep))
+        return(NULL)
+      Luminescence::get_RLum(object = x, record.id = which(keep), drop = FALSE)
     })
+  }
 
-    if (length(data_filtered) == 0)
+  ## reduce the shadow copy of the currently selected position to the curves
+  ## ticked in the curve table; NULL when no curve is left
+  filter_curves <- function() {
+    pos <- as.integer(input$positions)
+    if (is.na(pos) || pos < 1 || pos > length(values$data_shadow))
+      return(NULL)
+    curves <- values$curve_table
+    if (is.null(curves))
       return(NULL)
 
-    data_filtered
+    if (is.null(values$data_shadow[[pos]]))
+      return(NULL)
+
+    selected.idx <- which(curves$SEL)
+    if (length(selected.idx) == 0)
+      return(NULL)
+
+    Luminescence::get_RLum(object = values$data_shadow[pos],
+                           record.id = selected.idx,
+                           drop = FALSE)
   }
 
   ## build the data.frame shown in the rhandsontable used to
-  ## (de)select individual curves of the currently selected position
+  ## (de)select individual curves of the currently selected position; the
+  ## choices come from the shadow copy, so curves of an unselected record type
+  ## do not appear here at all
   make_curve_table <- function() {
     pos <- as.integer(input$positions)
-    if (is.na(pos) || pos > length(values$data_primary))
+    shadow <- values$data_shadow
+    if (is.na(pos) || pos < 1 || pos > length(shadow))
       return(NULL)
+    ## no curve of the selected record types for this aliquot: show an empty
+    ## table instead of leaving the one from the previous aliquot/selection
+    if (is.null(shadow[[pos]]))
+      return(data.frame(ID = integer(0), SEL = logical(0), TYPE = character(0),
+                        stringsAsFactors = FALSE))
 
-    records <- values$data_primary[[pos]]@records
+    records <- shadow[[pos]]@records
 
-    ## a curve is selected if it is still present in the filtered object
-    if (is.null(values$data_filtered)) {
-      selected <- seq_along(records) %in% numeric(0)
-    } else {
-      kept.uids <- tryCatch(get_uids(values$data_filtered[[1]]),
-                            error = function(e) NULL)
-      if (is.null(kept.uids)) {
-        selected <- rep(TRUE, length(records))
-      } else {
-        selected <- get_uids(values$data_primary[[pos]]) %in% kept.uids
-      }
-    }
+    ## restore individual deselections made before the record types changed
+    keep <- !vapply(records, function(x) x@.uid %in% values$deselected_uids,
+                    logical(1))
 
     data.frame(
       ID = seq_along(records),
-      SEL = selected,
+      SEL = keep,
       TYPE = vapply(records, function(x) x@recordType, character(1)),
       stringsAsFactors = FALSE
     )
+  }
+
+  ## (Re)build shadow copy, curve table and filtered data from the current
+  ## record-type and curve selection.
+  refresh_selection <- function() {
+    values$data_shadow <- make_shadow()
+    values$curve_table <- make_curve_table()
+    values$data_filtered <- filter_curves()
+    values$selected_curve_row <- 1
+  }
+
+  ## analysis object: the curves ticked in the curve table, or - while the curve
+  ## table has not been built yet, which is the case for a moment right after an
+  ## import - the shadow copy of the current aliquot with all its curves
+  analysis_object <- function() {
+    selection <- values$data_filtered
+    if (!is.null(selection))
+      return(selection)
+
+    ## the curve table exists, so nothing is ticked: nothing to analyse
+    if (!is.null(values$curve_table))
+      return(NULL)
+
+    pos <- as.integer(input$positions)
+    shadow <- values$data_shadow
+    if (is.null(shadow) || is.na(pos) || pos < 1 || pos > length(shadow))
+      return(NULL)
+    shadow[pos]
   }
 
   ## overall RC.Status of a stored result for a given position index, or NULL
@@ -304,9 +370,10 @@ function(input, output, session) {
   resetAll <- function() {
     ## clear all data/analysis state
     values$data_primary       <- NULL
+    values$data_shadow        <- NULL
     values$data_filtered      <- NULL
     values$curve_table        <- NULL
-    values$uids               <- NULL
+    values$deselected_uids    <- character(0)
     values$file_extension     <- NULL
     values$results            <- list()
     values$sar_result         <- NULL
@@ -369,11 +436,13 @@ function(input, output, session) {
     values$file_extension   <- "binx"
     values$data_primary     <- object
     values$results          <- list()
+    values$data_shadow      <- NULL
     values$data_filtered    <- NULL
+    values$curve_table      <- NULL
+    values$deselected_uids  <- character(0)
     values$lxtx_edits       <- list()
     values$lxtx_active_table <- NULL
     values$lxtx_last_position <- NULL
-    values$uids             <- get_uids(values$data_primary[[1]])
 
     valid.records <- tryCatch(
       Luminescence::get_RLum(object = values$data_primary[[1]],
@@ -489,20 +558,16 @@ function(input, output, session) {
 
     ## ensure results are reset when a new file is loaded
     values$results <- list()
+    values$data_shadow <- NULL
     values$data_filtered <- NULL
+    values$curve_table <- NULL
+    values$deselected_uids <- character(0)
 
     ## reset per-position LxTx edits and related state so edits made on the
     ## previously loaded file are not carried over to the new file
     values$lxtx_edits <- list()
     values$lxtx_active_table <- NULL
     values$lxtx_last_position <- NULL
-
-    ## The only way to identify curves in an RLum.Analysis object is by
-    ## using their uids. Therefore, we keep the list of uids in the primary
-    ## data, which is updated when the selected position is changed.
-    ## This allows us to keep the curve checkboxes reflect which curves are
-    ## selected/deselected.
-    values$uids <- get_uids(values$data_primary[[1]])
 
     RLumShiny:::tryNotify(valid.records <- Luminescence::get_RLum(
       object = values$data_primary[[1]], recordType = c("^OSL", "^IRSL")))
@@ -521,22 +586,20 @@ function(input, output, session) {
   # Position and record-type controls, the (de)select-curves table, and the
   # interactive single-curve plot.
 
-  ## (re)build the filtered data and curve table when the position changes OR
-  ## when a data set is (re)loaded.  It must run on data loads as well as on
-  ## position changes: reloading a file (e.g. the example data) does not change
-  ## input$positions, so a position-only observer would leave values$data_filtered
-  ## as NULL and make the analysis run over ALL positions at once (producing a
-  ## doubled/combined LxTx table).
+  ## (re)build the shadow copy, the curve table and the filtered data when the
+  ## position changes OR when a data set is (re)loaded.  It must run on data
+  ## loads as well as on position changes: reloading a file (e.g. the example
+  ## data) does not change input$positions, so a position-only observer would
+  ## leave values$data_shadow and values$curve_table at their previous state.
   observe({
     req(input$positions, values$data_primary)
-    values$data_filtered <- make_selection(input$positions,
-                                           values$selected_record_types)
-    values$uids <- get_uids(values$data_primary[[as.integer(input$positions)]])
-    values$curve_table <- make_curve_table()
-    values$selected_curve_row <- 1
+    refresh_selection()
   })
 
-  ## (re)build the filtered data and curve table when the record types change
+  ## (re)build the shadow copy and the curve table when the record types change:
+  ## curves of a record type that is not ticked disappear from the curve table
+  ## ("temporarily removed") and become unavailable for selection again as soon
+  ## as the type is ticked again, because data_primary is left untouched.
   observeEvent(input$recordTypes, {
     ## Skip programmatic re-renders (load/reload events with no real edits),
     ## mirroring the guard used for the curves table.
@@ -550,11 +613,7 @@ function(input, output, session) {
 
     ## record which record types are currently selected
     values$selected_record_types <- res$TYPE[res$SEL]
-
-    values$data_filtered <- make_selection(input$positions,
-                                           values$selected_record_types)
-    values$curve_table <- make_curve_table()
-    values$selected_curve_row <- 1
+    refresh_selection()
   })
 
   ## The rhandsontable is (re)rendered whenever a new file is loaded or the
@@ -568,6 +627,8 @@ function(input, output, session) {
     ## computed by the position/record-type observer. Recomputing here would
     ## replace values$data_filtered with a distinct object and make the main
     ## analysis observer's identity guard fail, running analyse_SAR twice.
+    ## (The curve table indexes the shadow copy, so a stale table cannot leak
+    ## curves of an unselected record type back into the analysis.)
     chg <- input$curves$changes
     if (is.null(chg) || is.null(chg$event) || is.null(chg$changes))
       return(NULL)
@@ -578,16 +639,19 @@ function(input, output, session) {
 
     values$curve_table <- res
 
-    selected.idx <- which(res$SEL)
-    if (length(selected.idx) == 0) {
-      values$data_filtered <- NULL
-    } else {
-      pos <- as.integer(input$positions)
-      values$data_filtered <- Luminescence::get_RLum(
-        object = values$data_primary[pos],
-        record.id = selected.idx,
-        drop = FALSE)
+    ## remember the deselected curves by uid so the selection follows the
+    ## curves when the record-type selection rebuilds the curve table
+    pos <- as.integer(input$positions)
+    shadow <- values$data_shadow[[pos]]
+    if (!is.null(shadow)) {
+      uids <- get_uids(shadow)
+      ## the curve table is the reference here, so an edit on a row that no
+      ## longer exists in the shadow copy cannot be interpreted and is ignored
+      if (length(uids) == nrow(res))
+        values$deselected_uids <- uids[!res$SEL]
     }
+
+    values$data_filtered <- filter_curves()
   })
 
   ## prev/next buttons and direct numeric entry to select the position
@@ -648,7 +712,7 @@ function(input, output, session) {
   output$recordTypes <- renderRHandsontable({
     if (is.null(values$data_primary))
       return(NULL)
-    types <- sort(RLumShiny:::get_unique_types(values$data_primary))
+    types <- available_types()
     sel <- values$selected_record_types
     df <- data.frame(
       SEL = if (is.null(sel)) rep(TRUE, length(types)) else types %in% sel,
@@ -675,8 +739,12 @@ function(input, output, session) {
 
   ## (de)select individual curves via an editable table
   output$curves <- renderRHandsontable({
-    req(input$positions)
-    req(values$curve_table)
+    req(input$positions, values$curve_table)
+    ## nothing to select when no curve of the selected record types is left;
+    ## the empty table is rendered as blank (a widget renderer cannot return
+    ## arbitrary HTML)
+    if (nrow(values$curve_table) == 0)
+      return(NULL)
 
     ## match the height of the individual curve plot window; with more rows
     ## than fit in that height the surplus is reached via a scrollbar
@@ -702,17 +770,18 @@ function(input, output, session) {
   })
 
   output$curve_plot <- plotly::renderPlotly({
-    req(input$positions)
+    req(input$positions, values$data_shadow)
     pos <- as.integer(input$positions)
-    if (pos > length(values$data_primary))
+    shadow <- values$data_shadow
+    if (pos > length(shadow) || is.null(shadow[[pos]]))
       return(NULL)
 
     row <- values$selected_curve_row
     ## fall back to the first curve if the stored row is not selectable
     if (is.null(row) || row < 1 ||
-        row > length(values$data_primary[[pos]]@records))
+        row > length(shadow[[pos]]@records))
       row <- 1
-    curve <- values$data_primary[[pos]]@records[[row]]
+    curve <- shadow[[pos]]@records[[row]]
 
     ## combine the two log checkboxes into plot_RLum's log argument
     log_axis <- paste0(ifelse(input$curve_logx, "x", ""),
@@ -752,7 +821,7 @@ function(input, output, session) {
 
     values$args <- list(
       # analyse_SAR.CWOSL arguments
-      object = values$data_filtered %||% values$data_primary,
+      object = analysis_object(),
       signal_integral = input$signal_integral[1]:input$signal_integral[2],
       background_integral = background_integral,
       rejection.criteria = active_criteria(),
@@ -793,6 +862,14 @@ function(input, output, session) {
     ## input were to re-trigger this observer, it must not re-populate
     ## values$sar_result / values$results with previously analysed data.
     req(values$data_primary)
+    ## nothing to analyse when no curve is selected: drop the stale result so
+    ## the plot and the LxTx table do not show the previous selection
+    if (is.null(values$args$object)) {
+      values$sar_result <- NULL
+      values$lxtx_table <- NULL
+      values$lxtx_active_table <- NULL
+      return(NULL)
+    }
 
     ## Content-based guard: values$args is rebuilt as a fresh list() object on
     ## every relevant input change, and some of those rebuilds leave the actual
@@ -845,7 +922,15 @@ function(input, output, session) {
       min = 0, max = 1, value = 0.5,
       expr = RLumShiny:::tryNotify(do.call(analyse_SAR.CWOSL, full_args))
     )
-    if (!inherits(full_result, "RLum.Results")) return(NULL)
+    if (!inherits(full_result, "RLum.Results")) {
+      ## the run failed (e.g. a curve selection that is not a valid SAR
+      ## sequence): drop the previous result instead of leaving a stale plot and
+      ## LxTx table that no longer match the selection
+      values$sar_result <- NULL
+      values$lxtx_table <- NULL
+      values$lxtx_active_table <- NULL
+      return(NULL)
+    }
 
     ## Store both the live result (may later be patched by user edits) and the
     ## unmodified baseline (used to restore on Reset).
@@ -968,11 +1053,18 @@ function(input, output, session) {
   ## observer and cause an unnecessary single-position re-analysis).
   run_batch_analysis <- function(criteria) {
     req(values$data_primary, values$args)
+    ## all aliquots reduced to the selected record types; the per-curve
+    ## selection of the currently shown aliquot does not apply to a batch run.
+    ## Fall back to the bare object only while the shadow copy is not built yet.
+    object <- values$data_shadow %||% values$data_primary
+    if (length(object) == 0)
+      return(NULL)
+
     seed <- get_seed()
     if (!is.null(seed)) set.seed(seed)
 
     all_args        <- values$args
-    all_args$object <- values$data_primary
+    all_args$object <- object
     all_args$rejection.criteria <- criteria
     all_args$plot   <- FALSE
 
@@ -991,7 +1083,11 @@ function(input, output, session) {
                                          idx, "/", length(positions),
                                          " (aliquot #", positions[idx], ")"))
           pos_args        <- all_args
-          pos_args$object <- values$data_primary[idx]
+          ## skip aliquots that have no records of the selected record types
+          if (is.null(pos_args$object[[idx]]) ||
+              length(pos_args$object[[idx]]@records) == 0)
+            next
+          pos_args$object <- pos_args$object[idx]
           res <- RLumShiny:::tryNotify(do.call(analyse_SAR.CWOSL, pos_args))
           if (inherits(res, "RLum.Results"))
             values$results[[idx]] <- res$data[res$data$POS == positions[idx], ]
@@ -1150,14 +1246,11 @@ function(input, output, session) {
   ## TRUE (with $table) when the row count does not match, or NULL on failure.
   ## Only called for aliquots other than the currently selected one.
   refit_position <- function(idx, dose) {
-    types <- values$selected_record_types
-    if (is.null(types))
-      types <- sort(RLumShiny:::get_unique_types(values$data_primary))
-    types <- grepv("^_", types, invert = TRUE)
-    if (length(types) == 0)
+    ## aliquot reduced to the selected record types (NULL when none is left)
+    filtered <- (values$data_shadow %||% values$data_primary)[idx]
+    if (length(filtered) == 0 || is.null(filtered[[1]]) ||
+        length(filtered[[1]]@records) == 0)
       return(NULL)
-    data_pos <- values$data_primary[idx]
-    filtered <- lapply(data_pos, function(x) subset(x, recordType %in% types))
 
     seed <- get_seed()
     if (!is.null(seed)) set.seed(seed)
@@ -1393,6 +1486,8 @@ function(input, output, session) {
   # Build the reproducible R code shown on the "R code" tab and wire up the
   # export handlers (code and plot).
   observe({
+    ## printCode() replaces the first argument by `arg1`, so the analysis object
+    ## itself never ends up in the generated code and may be NULL here
     # nested renderText({}) for code output on "R plot code" tab
     code.output <- callModule(RLumShiny:::printCode, "printCode",
                               n_inputs = 1,
@@ -1405,8 +1500,15 @@ function(input, output, session) {
       code.output
     })##EndOf::renderText({})
 
+    ## the plot export re-runs the analysis, which needs a data object even
+    ## when no curve is selected in the app
+    export_args <- values$args
+    if (!is.null(export_args) && is.null(export_args$object))
+      export_args$object <- values$data_primary
+
     callModule(RLumShiny:::exportCodeHandler, "export", code = code.output)
-    callModule(RLumShiny:::exportPlotHandler, "export", fun = "analyse_SAR.CWOSL", args = values$args)
+    callModule(RLumShiny:::exportPlotHandler, "export", fun = "analyse_SAR.CWOSL",
+               args = export_args)
   })
 
 
