@@ -47,7 +47,7 @@ RLumShinyAddin <- function() {
     "huntley2006" = list(title = "Huntley (2006)",
                          keyword = "huntley2006",
                          category = "plot",
-                         description = "The function calculatse the expected sample specific fraction of saturation based on the model of Huntley (2006), using the approach as implemented in Kars et al. (2008) or Guralnik et al. (2015)"),
+                         description = "The function calculates the expected sample specific fraction of saturation based on the model of Huntley (2006), using the approach as implemented in Kars et al. (2008) or Guralnik et al. (2015)"),
 
     "irsarRF" = list(title = "IRSAR RF",
                      keyword = "irsarRF",
