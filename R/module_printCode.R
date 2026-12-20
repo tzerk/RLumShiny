@@ -87,7 +87,7 @@ printCode <- function(input, output, session, ...,
     if (inherits(arg, "character"))
       arg <- paste0("'", arg, "'")
     if (inherits(arg, "list"))
-      arg <- deparse(arg)
+      arg <- paste(trimws(deparse(arg)), collapse = " ")
     if (length(arg) > 1) {
       ## use the range notation when possible
       if (is.numeric(arg) && !anyNA(arg) && identical(arg, seq(min(arg), max(arg))))
